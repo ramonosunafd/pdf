@@ -312,12 +312,17 @@ async function go(file){
 
     // Auto-detect document type
     const tl=txt.toLowerCase();
-    if(tl.includes('comprovante de transferência')||tl.includes('comprovante de transferencia')||tl.includes('sispag')||tl.includes('itaú')||tl.includes('itau unibanco')){
-      docType='itau';
-    } else if(tl.includes('corpay')||tl.includes('cambridge mercantile')||tl.includes('spot deal')){
+    // Order matters: most specific markers first. Never detect by bank name alone,
+    // because wires and ACH reports list Itau/other banks as beneficiary banks.
+    const isCorpay=tl.includes('corpay')||tl.includes('cambridge mercantile')||tl.includes('spot deal');
+    const isWFWire=tl.includes('beneficiary bank')&&(tl.includes('confirmation no')||tl.includes('debit account')||tl.includes('wire fee assignment'));
+    const isItau=tl.includes('comprovante de transferência')||tl.includes('comprovante de transferencia')||tl.includes('comprovante de operação')||tl.includes('comprovante de operacao')||tl.includes('sispag');
+    if(isCorpay){
       docType='corpay';
-    } else if(tl.includes('wire')&&(tl.includes('beneficiary')||tl.includes('payment id'))){
+    } else if(isWFWire){
       docType='wire';
+    } else if(isItau){
+      docType='itau';
     } else {
       docType='ach';
     }
@@ -416,7 +421,7 @@ Rules:
 REPORT TEXT:
 ${text.slice(0,12000)}`;
   } else if(docType==='wire'){
-    maxTokens=4000;
+    maxTokens=8000;
     prompt=`Extract all wire payment data from this Wells Fargo Wire Payment Detail report.
 Return ONLY valid JSON — no markdown, no explanation.
 
@@ -447,9 +452,10 @@ Return ONLY valid JSON — no markdown, no explanation.
 }
 
 Important: Extract ALL recipients from ALL pages (up to 20).
+Keep every string value SHORT (under 60 characters). For address and bank_address give only the city, not the full street address.
 
 REPORT TEXT:
-${text.slice(0,12000)}`;
+${text.slice(0,20000)}`;
   } else {
     prompt=`Extract all payment data from this Wells Fargo ACH Payment Detail report.
 Return ONLY valid JSON — no markdown, no explanation.
