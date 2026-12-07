@@ -13,6 +13,7 @@ const CONFIG = {
 </script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 body{font-family:system-ui,-apple-system,sans-serif;background:#f5f5f0;color:#1a1a18;min-height:100vh;padding:24px 16px}
@@ -106,7 +107,7 @@ tr:last-child td{border-bottom:none}
 
     <!-- SEND TAB -->
     <div id="t-send">
-      <h2>1 &nbsp;Upload Payment PDF</h2>
+      <h2>1 &nbsp;Upload Payment File (PDF or Excel)</h2>
       <p style="font-size:13px;color:#666;margin-bottom:12px">
         Supports <span style="color:#C0392B;font-weight:600">ACH</span>,
         <span style="color:#1A56A0;font-weight:600">Wire</span>,
@@ -114,10 +115,10 @@ tr:last-child td{border-bottom:none}
         <span style="color:#D35400;font-weight:600">Itaú</span> reports — auto-detected.
       </p>
       <div class="drop-zone" id="dz" ondragover="dv(event,1)" ondragleave="dv(event,0)" ondrop="dd(event)">
-        <input type="file" accept=".pdf" onchange="fp(event)">
+        <input type="file" accept=".pdf,.xlsx,.xls" onchange="fp(event)">
         <div style="font-size:28px;margin-bottom:8px">📄</div>
-        <div style="font-size:14px;color:#555">Drop PDF here or click to browse</div>
-        <div style="font-size:12px;color:#999;margin-top:4px">Wells Fargo ACH, Wells Fargo Wire, Corpay Spot Deal, or Itaú Comprovante</div>
+        <div style="font-size:14px;color:#555">Drop PDF or Excel file here, or click to browse</div>
+        <div style="font-size:12px;color:#999;margin-top:4px">Wells Fargo ACH or Wire (Excel recommended, PDF also works), Corpay Spot Deal (PDF), Itaú Comprovante (PDF)</div>
       </div>
       <div id="ps"></div>
       <div class="div"></div>
@@ -295,6 +296,7 @@ function fp(e){go(e.target.files[0]);}
 async function go(file){
   if(!file)return;
   batch=null;document.getElementById('parsed').style.display='none';
+  if(/\.(xlsx|xls)$/i.test(file.name)){return goExcel(file);}
   ss('ps','i','<span class="spin"></span>Extracting text from PDF...');
   try{
     const buf=await file.arrayBuffer();
@@ -330,6 +332,110 @@ async function go(file){
     ss('ps','i',`<span class="spin"></span>Parsing ${docType==='itau'?'Itaú':docType.toUpperCase()} document with AI...`);
     await parse(txt);
   }catch(e){ss('ps','e','Extraction failed: '+e.message);}
+}
+
+
+/* ── Wells Fargo Excel import (no AI needed) ── */
+function xClean(v){return String(v==null?'':v).replace(/\s+/g,' ').trim();}
+function xAmt(v){const n=parseFloat(String(v||'').replace(/[^0-9.\-]/g,''));return isNaN(n)?'':n.toFixed(2);}
+async function goExcel(file){
+  ss('ps','i','<span class="spin"></span>Reading Excel file...');
+  try{
+    if(typeof XLSX==='undefined')throw new Error('Excel library did not load. Check your internet connection and refresh.');
+    const wb=XLSX.read(await file.arrayBuffer(),{type:'array'});
+    const ws=wb.Sheets[wb.SheetNames[0]];
+    const rows=XLSX.utils.sheet_to_json(ws,{header:1,raw:false,defval:''});
+    // find header row
+    let hi=-1;
+    for(let i=0;i<Math.min(rows.length,10);i++){
+      const t=rows[i].map(c=>xClean(c).toLowerCase());
+      if(t.includes('beneficiary name')||t.includes('recipient name')){hi=i;break;}
+    }
+    if(hi<0)throw new Error('Unrecognized Excel format: could not find a "Beneficiary Name" or "Recipient Name" column.');
+    const hdr=rows[hi].map(c=>xClean(c).toLowerCase());
+    const col={};hdr.forEach((h,i)=>{if(h&&!(h in col))col[h]=i;});  // first occurrence wins for duplicate headers
+    const data=rows.slice(hi+1).filter(r=>r.some(c=>xClean(c)));
+    const g=(r,name)=>{const i=col[name.toLowerCase()];return i===undefined?'':xClean(r[i]);};
+    const warns=[];
+
+    if('beneficiary name' in col&&'confirmation number 1' in col){
+      // ---------- WIRE ----------
+      docType='wire';
+      const recs=data.filter(r=>g(r,'Beneficiary Name'));
+      if(!recs.length)throw new Error('No wire rows found in the Excel file.');
+      const recipients=recs.map((r,i)=>{
+        const status=g(r,'Status');
+        if(status&&status.toLowerCase()!=='successful')warns.push(`${g(r,'Beneficiary Name')}: status is "${status}"`);
+        return {
+          seq:i+1,
+          payment_id:g(r,'Payment ID'),
+          swift_confirmation:g(r,'Confirmation Number 1'),
+          trn_confirmation:g(r,'TRN'),
+          name:g(r,'Beneficiary Name'),
+          address:g(r,'Beneficiary City'),
+          country:g(r,'Beneficiary Country Code'),
+          account_number:g(r,'Beneficiary Account Number'),
+          bank_name:g(r,'Beneficiary Bank Name'),
+          bank_address:g(r,'Beneficiary Bank City')||g(r,'Beneficiary Bank Address Line 2'),
+          bank_bic:g(r,'Beneficiary Bank ID'),
+          amount:xAmt(g(r,'Amount')),
+          currency:g(r,'Transaction Currency')||'USD',
+          value_date:g(r,'Value Date'),
+          purpose:g(r,'Purpose of Payment'),
+          addenda:g(r,'OBI Line 1')
+        };
+      });
+      const f=recs[0];
+      batch={
+        payment_date:g(f,'Value Date')||g(f,'Execution Date'),
+        originating_account:[g(f,'Debit Account Number'),g(f,'Debit Account')].filter(Boolean).join(' '),
+        company_name:g(f,'Debit Account')||CONFIG.COMPANY_NAME,
+        currency:g(f,'Transaction Currency')||'USD',
+        recipients
+      };
+    } else if('recipient name' in col&&'batch/payment id' in col){
+      // ---------- ACH ----------
+      docType='ach';
+      const first=data.find(r=>g(r,'Batch/Payment ID'))||data[0];
+      const recs=data.filter(r=>g(r,'Recipient Name'));
+      if(!recs.length)throw new Error('No ACH recipient rows found in the Excel file.');
+      const type=g(first,'Type');
+      if(type&&type.toUpperCase()!=='ACH')warns.push(`file Type is "${type}", not ACH`);
+      const batchStatus=g(first,'Status');
+      const recipients=recs.map((r,i)=>({
+        seq:i+1,
+        name:g(r,'Recipient Name'),
+        bank_routing:g(r,'Recipient Bank ID'),
+        account_number:g(r,'Recipient Account Number'),
+        amount:xAmt(g(r,'Recipient Amount')),
+        account_type:g(r,'Recipient Account Type'),
+        addenda:g(r,'Recipient Addenda')
+      }));
+      batch={
+        batch_id:g(first,'Batch/Payment ID'),
+        payment_date:g(first,'Payment Date'),
+        originating_account:g(first,'Originating Account'),
+        company_name:g(first,'ACH Company Name')||CONFIG.COMPANY_NAME,
+        company_id:g(first,'ACH Company ID'),
+        payment_description:g(first,'Payment Description'),
+        ach_type:g(first,'ACH Payment Type'),
+        total_amount:xAmt(g(first,'Total Send Amount')),
+        currency:g(recs[0],'Recipient Currency')||g(first,'Send Currency')||'USD',
+        recipients
+      };
+      // sanity check: recipient amounts should add up to the batch total
+      const sum=recipients.reduce((a,r)=>a+(parseFloat(r.amount)||0),0);
+      if(batch.total_amount&&Math.abs(sum-parseFloat(batch.total_amount))>0.005)
+        warns.push(`recipient amounts add up to ${sum.toFixed(2)} but the batch total is ${batch.total_amount}`);
+      if(+g(first,'Recipients Count')&&+g(first,'Recipients Count')!==recipients.length)
+        warns.push(`file says ${g(first,'Recipients Count')} recipients but ${recipients.length} rows were read`);
+      if(batchStatus)warns.push(`batch status in the file is "${batchStatus}"`);
+    } else {
+      throw new Error('Unrecognized Excel format. Expected a Wells Fargo Wire payment export or an ACH Payment Detail Report.');
+    }
+    renderBatch();
+    ss('ps',warns.length?'w':'o',`✓ Read ${batch.recipients.length} ${docType.toUpperCase()} recipient${batch.recipients.length!==1?'s':''} from Excel (no AI used)`+(warns.length?`<br>⚠ Please check: ${warns.map(x).join('; ')}`:''));
+  }catch(e){ss('ps','e','Excel read failed: '+e.message);}
 }
 
 /* ── Claude parse ── */
@@ -474,7 +580,7 @@ ${text.slice(0,4000)}`;
     const res=await fetch('https://api.anthropic.com/v1/messages',{
       method:'POST',
       headers:{'Content-Type':'application/json','x-api-key':CONFIG.ANTHROPIC_API_KEY,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'},
-              body:JSON.stringify({model:'claude-sonnet-4-6',max_tokens:maxTokens,messages:[{role:'user',content:prompt}]})
+      body:JSON.stringify({model:'claude-sonnet-4-6',max_tokens:maxTokens,messages:[{role:'user',content:prompt}]})
     });
     const data=await res.json();
     if(data.error)throw new Error(data.error.message);
@@ -671,7 +777,7 @@ function mkWirepdf(r,b){
   pdfSubbar(doc,`Payment ID: ${r.payment_id||''}`,`Value Date: ${r.value_date||b.payment_date||''}`,`Generated: ${new Date().toLocaleDateString('en-US')}`,W,M,'wire');
   let y=104;
   pdfSection(doc,'Confirmation',M,y,W-M*2,'wire');y+=22;
-  [['SWIFT Confirmation',r.swift_confirmation||''],['TRN',r.trn_confirmation||''],
+  [[/^chips/i.test(r.swift_confirmation||'')?'CHIPS Confirmation':'SWIFT Confirmation',r.swift_confirmation||''],['TRN',r.trn_confirmation||''],
    ['Payment ID',r.payment_id||''],['Value Date',r.value_date||b.payment_date||'']]
   .forEach(([l,v],i)=>{const col=i%2===0?M:W/2+16;if(i%2===0&&i>0)y+=38;pdfField(doc,l,v,col,y,W/2-M-16);});y+=52;
   doc.setDrawColor(...COLORS.wire.h);doc.setLineWidth(0.5);doc.line(M,y,W-M,y);y+=16;
@@ -684,7 +790,7 @@ function mkWirepdf(r,b){
   [['Bank Name',r.bank_name||''],['BIC / SWIFT',r.bank_bic||''],
    ['Bank Address',r.bank_address||''],['Purpose',r.purpose||'']]
   .forEach(([l,v],i)=>{const col=i%2===0?M:W/2+16;if(i%2===0&&i>0)y+=38;pdfField(doc,l,v,col,y,W/2-M-16);});y+=52;
-  pdfAmountBox(doc,'Amount Sent',`${fmt(r.amount)} ${b.currency||'USD'}`,null,M,y,W,'wire');y+=80;
+  pdfAmountBox(doc,'Amount Sent',`${fmt(r.amount)} ${r.currency||b.currency||'USD'}`,null,M,y,W,'wire');y+=80;
   pdfStatusBadge(doc,'SUCCESSFUL',W,y,'wire');
   pdfFooter(doc,M,W);
   return doc.output('arraybuffer');
@@ -816,11 +922,11 @@ async function sendAll(){
       else if(docType==='itau') pdfBuf=mkItaupdf(r,batch);
       else pdfBuf=mkACHpdf(r,batch);
 
-      const dateStr=docType==='corpay'?batch.deal_date:docType==='wire'?(r.value_date||batch.payment_date||''):batch.payment_date||'';
-      const pidStr=docType==='corpay'?batch.deal_number:docType==='wire'?(r.payment_id||''):batch.batch_id||'';
-      const amtStr=docType==='corpay'?fmt(r.usd_cost):fmt(r.amount);
+      const dateStr=docType==='corpay'?batch.deal_date:docType==='itau'?(r.transfer_date||batch.payment_date||''):docType==='wire'?(r.value_date||batch.payment_date||''):batch.payment_date||'';
+      const pidStr=docType==='corpay'?batch.deal_number:docType==='itau'?(r.transaction_id||''):docType==='wire'?(r.payment_id||''):batch.batch_id||'';
+      const amtStr=docType==='corpay'?fmt(r.usd_cost):docType==='itau'?`R$ ${r.amount}`:fmt(r.amount);
       const subj=tpl.replace('{name}',r.name).replace('{amount}',amtStr).replace('{date}',dateStr).replace('{payment_id}',pidStr);
-      const prefix={ach:'ACH',wire:'Wire',corpay:'Corpay'}[docType];
+      const prefix={ach:'ACH',wire:'Wire',corpay:'Corpay',itau:'Itau'}[docType];
       const fname=`${prefix}_Receipt_${r.name.replace(/\s+/g,'_')}_${dateStr.replace(/\//g,'-')}.pdf`;
 
       let body=customBody;
